@@ -1,0 +1,71 @@
+"""Тест публикации с подробным описанием"""
+import sys
+sys.stdout.reconfigure(encoding='utf-8')
+
+import asyncio
+import os
+from dotenv import load_dotenv
+from telegram import Bot
+from parser import NewsParser
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+CHANNEL_ID = os.getenv("CHANNEL_ID")
+
+async def test():
+    bot = Bot(token=BOT_TOKEN)
+    parser = NewsParser()
+    
+    print(f"Bot: @{(await bot.get_me()).username}")
+    print(f"Channel: {CHANNEL_ID}")
+    print()
+    
+    # Получаем новости
+    news_list = parser.parse_feeds()
+    print(f"Naideno novostey: {len(news_list)}")
+    
+    if not news_list:
+        print("Novostey net")
+        return
+    
+    # Публикуем первые 3 новости
+    for i, news in enumerate(news_list[:3], 1):
+        pub_date = news['published'][:16].replace('T', ' ')
+        
+        message = (
+            f"📰 **{news['title']}**\n\n"
+            f"📝 {news['summary']}\n\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 Источник: {news['source']}\n"
+            f"🕒 {pub_date}\n"
+            f"🔗 [Полная версия]({news['link']})"
+        )
+        
+        print(f"\n{i}. Otpravlyayu novost...")
+        print(f"   Image: {'✅' if news.get('image') else '❌'}")
+        print(f"   Summary length: {len(news['summary'])}")
+        
+        try:
+            if news.get("image"):
+                await bot.send_photo(
+                    chat_id=CHANNEL_ID,
+                    photo=news["image"],
+                    caption=message,
+                    parse_mode="Markdown",
+                )
+            else:
+                await bot.send_message(
+                    chat_id=CHANNEL_ID,
+                    text=message,
+                    parse_mode="Markdown",
+                )
+            print(f"   [OK] Otpravleno!")
+        except Exception as e:
+            print(f"   [ERROR] {e}")
+    
+    await bot.close()
+    print("\nGotovo!")
+
+if __name__ == "__main__":
+    asyncio.run(test())

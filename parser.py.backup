@@ -1,0 +1,133 @@
+import feedparser,json,os,re
+from datetime import datetime,timedelta
+from typing import List,Dict,Optional
+import requests
+from config import RSS_FEEDS,LAST_NEWS_FILE,USE_AI,USE_OLLAMA,USE_GIGACHAT
+REQUEST_TIMEOUT=15
+MAX_AGE_HOURS=999
+ai_client=None
+if USE_OLLAMA:
+    try:
+        from ollama import ollama
+        ai_client=ollama
+    except:USE_OLLAMA=False
+elif USE_GIGACHAT:
+    try:
+        from gigachat import gigachat
+        ai_client=gigachat
+    except:USE_GIGACHAT=False
+class NewsParser:
+    def __init__(self):
+        self.last_news=self._load_last_news()
+        self.published_titles=set()
+    def _load_last_news(self)->Dict[str,str]:
+        if os.path.exists(LAST_NEWS_FILE):
+            with open(LAST_NEWS_FILE,"r",encoding="utf-8")as f:return json.load(f)
+        return{}
+    def _save_last_news(self)->None:
+        with open(LAST_NEWS_FILE,"w",encoding="utf-8")as f:json.dump(self.last_news,f,ensure_ascii=False,indent=2)
+    def _get_news_id(self,entry:dict)->str:return entry.get("id",entry.get("link",""))
+    def _normalize_title(self,title:str)->str:
+        t=title.lower().strip()
+        t=re.sub(r'[^а-яa-z0-9\s]','',t)
+        t=' '.join(t.split())
+        return t
+    def _is_duplicate(self,title:str)->bool:
+        norm_title=self._normalize_title(title)
+        for saved_title in self.last_news.values():
+            if self._normalize_title(saved_title)==norm_title:return True
+        for pub_title in self.published_titles:
+            if self._normalize_title(pub_title)==norm_title:return True
+        return False
+    def _parse_date(self,date_str:str)->Optional[datetime]:
+        if not date_str:return None
+        try:
+            date_str=date_str.replace('GMT','+0000').replace('UT','+0000')
+            return datetime.strptime(date_str[:25],"%a, %d %b %Y %H:%M:%S")
+        except:
+            try:return datetime.fromisoformat(date_str[:19])
+            except:return None
+    def _is_fresh(self,published_str:str)->bool:
+        pub_date=self._parse_date(published_str)
+        if not pub_date:
+            print(f"⚠️ Не удалось парсить дату: {published_str}")
+            return False
+        age=datetime.now()-pub_date
+        hours_old=age.total_seconds()/3600
+        is_fresh=hours_old<=MAX_AGE_HOURS
+        if not is_fresh:
+            print(f"🕒 Старая новость ({hours_old:.1f}ч): {published_str[:50]}")
+        return is_fresh
+    def _extract_image(self,entry:dict,full_text:str=None,url:str=None)->Optional[str]:
+        if"media_content"in entry:
+            for media in entry.media_content:
+                url_media=media.get("url","")
+                if url_media and url_media.endswith((".jpg",".jpeg",".png",".webp")):return url_media
+        if"enclosures"in entry:
+            for enc in entry.enclosures:
+                url_enc=enc.get("href",enc.get("url",""))
+                if url_enc and url_enc.endswith((".jpg",".jpeg",".png",".webp")):return url_enc
+        if"summary"in entry:
+            m=re.search(r'<img[^>]+src=["\']([^"\']+\.(?:jpg|jpeg|png|webp))["\']',entry.summary,re.IGNORECASE)
+            if m:return m.group(1)
+        if url:
+            img=self._fetch_image_from_url(url)
+            if img:return img
+        if full_text:
+            m=re.search(r'<img[^>]+src=["\']([^"\']+\.(?:jpg|jpeg|png|webp))["\']',full_text,re.IGNORECASE)
+            if m:return m.group(1)
+        return None
+    def _fetch_image_from_url(self,url:str)->Optional[str]:
+        try:
+            headers={"User-Agent":"Mozilla/5.0"}
+            response=requests.get(url,headers=headers,timeout=REQUEST_TIMEOUT)
+            m=re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',response.text,re.IGNORECASE)
+            if m:return m.group(1)
+            m=re.search(r'<img[^>]+src=["\']([^"\']+\.(?:jpg|jpeg|png|webp))["\']',response.text,re.IGNORECASE)
+            if m:return m.group(1)
+        except:pass
+        return None
+    def parse_feeds(self)->List[Dict]:
+        new_news=[];seen_ids=set(self.last_news.keys());duplicates=0;old=0
+        for feed_info in RSS_FEEDS:
+            try:
+                feed=feedparser.parse(feed_info["url"])
+                if not feed.entries:continue
+                for entry in feed.entries[:10]:
+                    news_id=self._get_news_id(entry)
+                    title=entry.get("title","")
+                    link=entry.get("link","")
+                    published=entry.get("published","")
+                    if news_id in seen_ids:continue
+                    if self._is_duplicate(title):
+                        duplicates+=1
+                        print(f"⚠️ Дубль: {title[:50]}")
+                        continue
+                    # Строгая проверка на свежесть
+                    if not self._is_fresh(published):
+                        old+=1
+                        continue
+                    summary=self._clean_summary(entry.get("summary",""))
+                    full_text=self._fetch_full_article(link)
+                    article_text=full_text if full_text else summary
+                    if len(article_text)<50:continue
+                    image=self._extract_image(entry,full_text,link)
+                    if USE_AI and ai_client:
+                        categories=ai_client.categorize(article_text)
+                        hashtags=ai_client.generate_hashtags(article_text,title)
+                        ai_summary=ai_client.summarize(article_text,800)
+                    else:
+                        categories=["Новости"];hashtags=["#новости"];ai_summary=article_text[:800]
+                    if len(ai_summary)>3500:ai_summary=ai_summary[:3497]+"..."
+                    news_item={"id":news_id,"title":title,"link":link,"source":feed_info["name"],"published":published,"summary":ai_summary,"full_text":article_text,"image":image,"categories":categories,"hashtags":hashtags}
+                    new_news.append(news_item);seen_ids.add(news_id);self.last_news[news_id]=title;self.published_titles.add(title)
+            except Exception as e:print(f"[ERROR]{feed_info['name']}:{e}")
+        if new_news:self._save_last_news()
+        new_news.sort(key=lambda x:x["published"],reverse=True)
+        print(f"\n📊 Итого: Найдено={len(new_news)}, Дублей={duplicates}, Старых={old}")
+        return new_news
+    def _clean_summary(self,summary:str)->str:clean=re.sub(r"<[^>]+>","",summary);return" ".join(clean.split())
+    def _fetch_full_article(self,url:str)->Optional[str]:
+        try:headers={"User-Agent":"Mozilla/5.0"};response=requests.get(url,headers=headers,timeout=REQUEST_TIMEOUT);paragraphs=re.findall(r'<p[^>]*>([^<]+)</p>',response.text);clean=" ".join(re.sub(r"<[^>]+>","", " ".join(paragraphs)).split());return clean[:4000] if len(clean)>100 else None
+        except:return None
+    def get_statistics(self)->Dict:return{"total_stored":len(self.last_news),"sources":len(RSS_FEEDS),"ai_enabled":USE_AI,"ai_type":"Ollama" if USE_OLLAMA else("GigaChat" if USE_GIGACHAT else"Нет"),"max_age_hours":MAX_AGE_HOURS}
