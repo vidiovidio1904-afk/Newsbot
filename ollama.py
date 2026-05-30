@@ -25,7 +25,7 @@ class OllamaClient:
             print(f"Ollama error: {e}")
             return None
 
-    def summarize(self, text: str, max_length: int = 500) -> str:
+    def summarize(self, text: str, max_length: int = 2000) -> str:
         prompt = f"Сделай краткое изложение текста (максимум {max_length} символов). Выдели главное.\n\nТекст:\n{text}\n\nКратко:"
         return self.chat([{"role": "user", "content": prompt}], 0.2) or text[:max_length]
 
